@@ -1,0 +1,7 @@
+type, client, tx, amount
+deposit,5,1,100
+withdrawal,5,2,75
+dispute,5,1,
+chargeback,5,1,
+withdrawal,5,3,50
+withdrawal,5,4,50

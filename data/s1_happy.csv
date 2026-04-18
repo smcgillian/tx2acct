@@ -1,0 +1,6 @@
+type, client, tx, amount
+deposit, 1, 1, 100
+withdrawal, 1, 2, 30
+withdrawal, 1, 3, 20
+deposit, 1, 4, 50
+
