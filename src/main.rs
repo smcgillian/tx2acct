@@ -20,7 +20,8 @@ fn init_logging() {
     let _ = builder.try_init();
 }
 
-fn main() {
+#[tokio::main]
+async fn main() {
     init_logging();
 
     // For this coding challenge, config is hardcoded so it will
@@ -41,5 +42,5 @@ fn main() {
 
     // Process the transactions
     let processor = TransactionProcessor::new(input, config.read_batch_size);
-    processor.run();
+    processor.run().await;
 }

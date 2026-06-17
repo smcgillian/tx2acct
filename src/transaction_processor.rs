@@ -1,10 +1,20 @@
 use log::error;
 use std::collections::{HashMap, VecDeque};
 use std::io;
+use futures_util::StreamExt;
+use tokio::fs::File;
+use tokio::sync::mpsc;
+use tokio::time::{self, Duration};
 
 use crate::account::AccountState;
 use crate::csv::{CsvAccountRow, CsvTxRow};
 use crate::transaction::{DisputeState, TransActionRecord, TransactionType};
+
+enum ProcessorEvent {
+    Batch(Vec<CsvTxRow>),
+    InputError(String),
+    InputComplete,
+}
 
 /// Processes transaction input in batches and accumulates account state.
 pub struct TransactionProcessor {
@@ -12,12 +22,8 @@ pub struct TransactionProcessor {
     csv_input_file: String,
     /// Number of records to process per batch. Use `-1` to read all at once, `0` is invalid.
     batch_size: i32,
-    /// Whether there is more input to be read.
-    pending_input: bool,
     /// Queue of transactions waiting to be processed in the current batch.
     tx_pending: VecDeque<CsvTxRow>,
-    /// Number of records already consumed from the CSV file across prior batches.
-    csv_record_offset: usize,
     /// Map of client id to account state.
     accounts: HashMap<u16, AccountState>,
     /// Map of transaction id to transaction record, used for dispute resolution.
@@ -30,90 +36,142 @@ impl TransactionProcessor {
         Self {
             csv_input_file,
             batch_size,
-            pending_input: true,
             tx_pending: VecDeque::new(),
-            csv_record_offset: 0,
             accounts: HashMap::new(),
             tx_history: HashMap::new(),
         }
     }
 
     /// Run the loop, depending on batch_size, it may run many times.
-    pub fn run(mut self) {
-        while self.pending_input {
-            self.populate_pending_queue();
+    pub async fn run(mut self) {
+        let (event_tx, mut event_rx) = mpsc::channel::<ProcessorEvent>(16);
+        let csv_input_file = self.csv_input_file.clone();
+        let batch_size = self.batch_size;
 
-            // If we don't have any more data, don't process it
-            if self.tx_pending.is_empty() {
-                break;
+        tokio::spawn(async move {
+            Self::read_input_batches(csv_input_file, batch_size, event_tx).await;
+        });
+
+        let mut input_complete = false;
+        let mut heartbeat = time::interval(Duration::from_millis(250));
+
+        loop {
+            tokio::select! {
+                maybe_event = event_rx.recv() => {
+                    match maybe_event {
+                        Some(ProcessorEvent::Batch(batch)) => {
+                            self.tx_pending.extend(batch);
+                            self.process_transactions();
+                        }
+                        Some(ProcessorEvent::InputError(message)) => {
+                            error!("{}", message);
+                        }
+                        Some(ProcessorEvent::InputComplete) => {
+                            input_complete = true;
+                        }
+                        None => break,
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if input_complete && self.tx_pending.is_empty() {
+                        break;
+                    }
+                }
             }
 
-            // Batch process the transations now in our queue
-            self.process_transactions();
+            if input_complete && self.tx_pending.is_empty() && event_rx.is_closed() {
+                break;
+            }
         }
 
         // We've processed all the pending tx, so output them
         self.write_accounts_to_stdio();
     }
 
-    /// Loads a batch of transactions into the pending queue.
-    fn populate_pending_queue(&mut self) {
-        // Make sure our batch list is clean so we don't duplicate
-        // input transaction records.
-        self.tx_pending.clear();
-
-        // We've specifiied this is an invalid batch size, but we need to check it anyway.
-        if self.batch_size == 0 {
-            error!("invalid state, batch_size of zero");
-            self.pending_input = false;
+    /// Reads input and publishes batch events into the async processor loop.
+    async fn read_input_batches(
+        csv_input_file: String,
+        batch_size: i32,
+        event_tx: mpsc::Sender<ProcessorEvent>,
+    ) {
+        if batch_size == 0 {
+            let _ = event_tx.send(ProcessorEvent::InputError(
+                "invalid state, batch_size of zero".to_string(),
+            )).await;
+            let _ = event_tx.send(ProcessorEvent::InputComplete).await;
             return;
         }
 
-        // Setup the csv reader
-        let mut rdr = match ::csv::ReaderBuilder::new()
-            .trim(::csv::Trim::All)
-            .from_path(&self.csv_input_file)
-        {
-            Ok(rdr) => rdr,
+        let input_file = match File::open(&csv_input_file).await {
+            Ok(file) => file,
             Err(err) => {
-                error!("failed to csv file: {}", err);
-                self.pending_input = false;
+                let _ = event_tx
+                    .send(ProcessorEvent::InputError(format!("failed to csv file: {}", err)))
+                    .await;
+                let _ = event_tx.send(ProcessorEvent::InputComplete).await;
                 return;
             }
         };
 
-        // -1 We need to read all the input from stdin to EOF
-        if self.batch_size == -1 {
-            for result in rdr.deserialize() {
+        let mut deserializer = csv_async::AsyncReaderBuilder::new()
+            .trim(csv_async::Trim::All)
+            .create_deserializer(input_file);
+        let mut tx_rows = deserializer.deserialize::<CsvTxRow>();
+
+        if batch_size == -1 {
+            let mut batch = Vec::new();
+
+            while let Some(result) = tx_rows.next().await {
                 match result {
-                    Ok(record) => self.tx_pending.push_back(record),
-                    Err(err) => error!("failed to deserialize CSV row: {}", err),
+                    Ok(record) => batch.push(record),
+                    Err(err) => {
+                        let _ = event_tx.send(ProcessorEvent::InputError(format!(
+                            "failed to deserialize CSV row: {}",
+                            err
+                        ))).await;
+                    }
                 }
             }
 
-            self.pending_input = false;
+            if !batch.is_empty() && event_tx.send(ProcessorEvent::Batch(batch)).await.is_err() {
+                return;
+            }
+
+            let _ = event_tx.send(ProcessorEvent::InputComplete).await;
             return;
         }
 
-        // Batch > 0, Read that batch of inputs, note this updates the csv_record_offset for the next batch
-        for result in rdr
-            .deserialize()
-            .skip(self.csv_record_offset)
-            .take(self.batch_size as usize)
-        {
+        let max_batch_size = batch_size as usize;
+        let mut batch = Vec::with_capacity(max_batch_size);
+
+        while let Some(result) = tx_rows.next().await {
             match result {
-                Ok(record) => self.tx_pending.push_back(record),
-                Err(err) => error!("failed to deserialize CSV row: {}", err),
+                Ok(record) => {
+                    batch.push(record);
+                    if batch.len() == max_batch_size {
+                        if event_tx
+                            .send(ProcessorEvent::Batch(std::mem::take(&mut batch)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let _ = event_tx.send(ProcessorEvent::InputError(format!(
+                        "failed to deserialize CSV row: {}",
+                        err
+                    ))).await;
+                }
             }
         }
 
-        // Check if we have any more data, if we do then update what we read so
-        // far to the offeset.
-        if self.tx_pending.is_empty() {
-            self.pending_input = false;
-        } else {
-            self.csv_record_offset += self.tx_pending.len();
+        if !batch.is_empty() && event_tx.send(ProcessorEvent::Batch(batch)).await.is_err() {
+            return;
         }
+
+        let _ = event_tx.send(ProcessorEvent::InputComplete).await;
     }
 
     /// Processes all currently queued transactions and updates account state.
